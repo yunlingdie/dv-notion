@@ -1,0 +1,9 @@
+# macOS 文件元数据
+.DS_Store
+
+# Vue 前端依赖和构建产物
+/frontend/node_modules/
+/frontend/dist/
+
+# Rust 后端构建产物
+/backend/target/
