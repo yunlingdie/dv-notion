@@ -1,3 +1,6 @@
+mod account;
+mod logging;
+
 use std::{fmt, path::PathBuf, sync::Arc};
 
 use axum::{
@@ -153,11 +156,15 @@ fn app(user: User, store: SqliteStore, secure: bool) -> Router {
         .layer(AuthManagerLayerBuilder::new(backend, sessions).build())
 }
 
+/// Loads configuration and keeps the log worker alive until the operation finishes.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().nth(1).as_deref() == Some("hash-password") {
+    let command = std::env::args().nth(1);
+    // The manual hash command retains its dedicated terminal output without runtime logging.
+    if command.as_deref() == Some("hash-password") {
         let first = rpassword::prompt_password("Password: ")?;
         let second = rpassword::prompt_password("Confirm password: ")?;
+        // Reject weak or mismatched input before printing a manually requested hash.
         if first.len() < 12 || first != second {
             return Err("Passwords must match and contain at least 12 bytes".into());
         }
@@ -165,23 +172,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let email = std::env::var("DV_NOTION_EMAIL")?
-        .trim()
-        .to_ascii_lowercase();
-    let password_hash = std::env::var("DV_NOTION_PASSWORD_HASH")?;
-    if !email.split_once('@').is_some_and(|(local, domain)| {
-        !local.is_empty()
-            && !domain.is_empty()
-            && !domain.contains('@')
-            && !email.chars().any(char::is_whitespace)
-    }) || !password_hash.starts_with("$argon2id$")
-    {
-        return Err("Configure a valid email and an Argon2id password hash".into());
+    // A missing optional .env is allowed; malformed content fails without printing its values.
+    let file = match dotenvy::from_path_iter(".env") {
+        Ok(entries) => entries
+            .collect::<Result<std::collections::HashMap<_, _>, _>>()
+            .map_err(|_| "Unable to read or parse .env in the current directory")?,
+        Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::collections::HashMap::new()
+        }
+        Err(_) => return Err("Unable to read or parse .env in the current directory".into()),
+    };
+    let config = |key: &str| std::env::var_os(key).or_else(|| file.get(key).map(Into::into));
+    let log_dir = logging::directory(config("DV_NOTION_LOG_DIR").as_deref())?;
+    // Account initialization alone owns the private password file and its directory checks.
+    if command.as_deref() == Some("create-account") {
+        return run(command.as_deref(), config, &log_dir).await;
+    }
+    let _log_guard = logging::init(&log_dir, config("DV_NOTION_LOG_LEVEL").as_deref())?;
+    tracing::info!(target: logging::TARGET, event = "backend_starting");
+    let result = run(command.as_deref(), config, &log_dir).await;
+    // Report a fixed event so database or authentication errors cannot expose their values.
+    if result.is_err() {
+        tracing::error!(target: logging::TARGET, event = "backend_failed");
+    }
+    result
+}
+
+/// Runs account setup or the HTTP server using the existing configuration and shared log directory.
+async fn run(
+    command: Option<&str>,
+    config: impl Fn(&str) -> Option<std::ffi::OsString>,
+    log_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let required_text = |key: &str| {
+        config(key)
+            .and_then(|value| value.into_string().ok())
+            .ok_or_else(|| format!("Set {key} in .env or the process environment"))
+    };
+    let email = account::email(&required_text("DV_NOTION_EMAIL")?)?;
+    let manual_hash = config("DV_NOTION_PASSWORD_HASH")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| "DV_NOTION_PASSWORD_HASH must be valid text")
+        })
+        .transpose()?
+        .filter(|value| !value.trim().is_empty());
+    // Only the existing setup command or normal server startup may use account data.
+    match command {
+        Some("create-account") if manual_hash.is_some() => {
+            return Err(
+                "An account is already configured by DV_NOTION_PASSWORD_HASH; not replacing it"
+                    .into(),
+            );
+        }
+        Some("create-account") | None => {}
+        Some(_) => {
+            return Err(
+                "Expected create-account, hash-password, or no command to run the server".into(),
+            );
+        }
     }
     let db_path = PathBuf::from(
-        std::env::var_os("DV_NOTION_SESSION_DB")
+        config("DV_NOTION_SESSION_DB")
+            .filter(|value| !value.is_empty())
             .ok_or("Set DV_NOTION_SESSION_DB to a private SQLite file path")?,
     );
+    // Relative database paths could silently open a different account database.
     if !db_path.is_absolute() {
         return Err("DV_NOTION_SESSION_DB must be an absolute path".into());
     }
@@ -203,14 +260,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .create_if_missing(true),
         )
         .await?;
+    account::migrate(&pool).await?;
+    // Generate credentials only for the explicit setup command, outside tracing.
+    if command == Some("create-account") {
+        let path = account::create(log_dir, &pool, &email).await?;
+        println!(
+            "Account created. Save the password from {} and then remove that file.",
+            path.display()
+        );
+        return Ok(());
+    }
+    // Prefer the stored account; the manual hash remains a compatibility fallback.
+    let password_hash = match account::stored_hash(&pool, &email).await? {
+        Some(hash) => hash,
+        None => manual_hash.ok_or("No account password is configured; run create-account first")?,
+    };
+    // Refuse unsupported password verifiers before accepting login requests.
+    if !password_hash.starts_with("$argon2id$") {
+        return Err("Configure a valid Argon2id password hash".into());
+    }
+    tracing::debug!(target: logging::TARGET, event = "account_loaded");
     let store = SqliteStore::new(pool);
     store.migrate().await?;
-    let secure = std::env::var("DV_NOTION_INSECURE_LOCAL_HTTP").as_deref() != Ok("1");
+    let secure =
+        config("DV_NOTION_INSECURE_LOCAL_HTTP").as_deref() != Some(std::ffi::OsStr::new("1"));
     let app = app(User::new(email, password_hash), store, secure);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 3000)).await?;
-    println!("dv-notion API listening on {}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
+    tracing::info!(target: logging::TARGET, event = "backend_started", address = %listener.local_addr()?);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    tracing::info!(target: logging::TARGET, event = "backend_stopped");
     Ok(())
+}
+
+/// Stops accepting requests on Ctrl-C or SIGTERM and lets the server drain before logs flush.
+async fn shutdown_signal() {
+    // Unix deployments also need graceful shutdown when the host sends SIGTERM.
+    #[cfg(unix)]
+    let result: std::io::Result<()> = async {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        // Wait for either supported shutdown signal without starting a polling loop.
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    .await;
+    // Other platforms use Tokio's portable Ctrl-C handler.
+    #[cfg(not(unix))]
+    let result = tokio::signal::ctrl_c().await;
+    // A handler failure must be visible without printing an arbitrary OS error.
+    if result.is_err() {
+        tracing::error!(target: logging::TARGET, event = "shutdown_signal_failed");
+    }
+    tracing::info!(target: logging::TARGET, event = "shutdown_requested");
 }
 
 #[cfg(test)]

@@ -7,3 +7,13 @@
 
 # Rust 后端构建产物
 /backend/target/
+
+# 后端本地配置（可能包含密码哈希）
+/backend/.env
+
+# 后端初始密码输出
+**/initial-password.txt
+**/.dv-notion-initial-password-*
+
+# 按天轮转的后端运行日志
+**/dv-notion.*.jsonl
