@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    ffi::OsStr,
     net::{IpAddr, SocketAddr},
     path::Path,
 };
@@ -13,21 +12,13 @@ pub fn load(path: &Path) -> Result<HashMap<String, String>, &'static str> {
 }
 
 /// Validates an IP literal and a fixed TCP port, retaining the local development defaults.
-pub fn listen_addr(host: Option<&OsStr>, port: Option<&OsStr>) -> Result<SocketAddr, &'static str> {
-    let host = host
-        .unwrap_or(OsStr::new(""))
-        .to_str()
-        .ok_or("DV_NOTION_HOST must be an IPv4 or IPv6 address")?
-        .trim();
+pub fn listen_addr(host: Option<&str>, port: Option<&str>) -> Result<SocketAddr, &'static str> {
+    let host = host.unwrap_or_default().trim();
     let host = if host.is_empty() { "127.0.0.1" } else { host };
     let host: IpAddr = host
         .parse()
         .map_err(|_| "DV_NOTION_HOST must be an IPv4 or IPv6 address")?;
-    let port = port
-        .unwrap_or(OsStr::new(""))
-        .to_str()
-        .ok_or("DV_NOTION_PORT must be an integer from 1 to 65535")?
-        .trim();
+    let port = port.unwrap_or_default().trim();
     let port = if port.is_empty() { "3000" } else { port };
     let port: u16 = port
         .parse()
@@ -91,9 +82,7 @@ mod tests {
             "127.0.0.1:3000"
         );
         assert_eq!(
-            listen_addr(Some(OsStr::new(" ")), Some(OsStr::new("")))
-                .unwrap()
-                .to_string(),
+            listen_addr(Some(" "), Some("")).unwrap().to_string(),
             "127.0.0.1:3000"
         );
         for (host, port, expected) in [
@@ -102,9 +91,7 @@ mod tests {
             (" 127.0.0.1 ", " 1 ", "127.0.0.1:1"),
         ] {
             assert_eq!(
-                listen_addr(Some(OsStr::new(host)), Some(OsStr::new(port)))
-                    .unwrap()
-                    .to_string(),
+                listen_addr(Some(host), Some(port)).unwrap().to_string(),
                 expected
             );
         }
@@ -114,11 +101,11 @@ mod tests {
             "[::1]",
             "invalid-host-sentinel",
         ] {
-            let error = listen_addr(Some(OsStr::new(host)), None).unwrap_err();
+            let error = listen_addr(Some(host), None).unwrap_err();
             assert!(!error.contains(host));
         }
         for port in ["0", "65536", "-1", "3.5", "invalid-port-sentinel"] {
-            let error = listen_addr(None, Some(OsStr::new(port))).unwrap_err();
+            let error = listen_addr(None, Some(port)).unwrap_err();
             assert_eq!(error, "DV_NOTION_PORT must be an integer from 1 to 65535");
         }
     }

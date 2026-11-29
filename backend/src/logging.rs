@@ -1,5 +1,4 @@
 use std::{
-    ffi::OsStr,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -20,46 +19,18 @@ use tracing_subscriber::{
 pub const TARGET: &str = "dv_notion::runtime";
 
 /// Resolves the shared log directory from the startup directory, defaulting to its logs subdirectory.
-pub fn directory(configured: Option<&OsStr>) -> std::io::Result<PathBuf> {
+pub fn directory(configured: Option<&str>) -> std::io::Result<PathBuf> {
     // Missing or empty settings use logs/; absolute paths stay absolute and other paths use the cwd.
     let path = configured
         .filter(|value| !value.is_empty())
-        .unwrap_or(OsStr::new("logs"));
+        .unwrap_or("logs");
     Ok(std::env::current_dir()?.join(path))
-}
-
-#[cfg(unix)]
-fn private_mode(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o077 == 0
-}
-
-#[cfg(not(unix))]
-fn private_mode(_: &fs::Metadata) -> bool {
-    false
-}
-
-fn require_directory(path: &Path, private: bool) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    #[cfg(unix)]
-    let shared_writes = {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o022 != 0
-    };
-    #[cfg(not(unix))]
-    let shared_writes = true;
-    if !metadata.is_dir() || shared_writes || (private && !private_mode(&metadata)) {
-        return Err(invalid(
-            "Expected a real directory with owner-only access for private account data",
-        ));
-    }
-    Ok(())
 }
 
 /// Validates real parent directories before creating or checking the log directory.
 #[cfg(unix)]
-fn private_directory(path: &Path, private: bool) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
+fn private_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     // Check every parent before creating anything so a symbolic link cannot redirect output.
     for parent in path.ancestors().skip(1) {
         // Parents must already exist as real directories, including intermediate components.
@@ -74,11 +45,18 @@ fn private_directory(path: &Path, private: bool) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    require_directory(path, private)
+    let metadata = fs::symlink_metadata(path)?;
+    // The password log directory must not grant any access to other users.
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(invalid(
+            "Expected a real directory with owner-only access for private account data",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn private_directory(_: &Path, _: bool) -> io::Result<()> {
+fn private_directory(_: &Path) -> io::Result<()> {
     Err(invalid(
         "Automatic account setup requires a Unix filesystem with private permissions",
     ))
@@ -88,13 +66,13 @@ fn private_directory(_: &Path, _: bool) -> io::Result<()> {
 /// This synchronous write bypasses verbosity filters and is durable before account commit.
 pub fn initial_password(
     directory: &Path,
-    configured_rotation: Option<&OsStr>,
+    configured_rotation: Option<&str>,
     account: &str,
     password: &str,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let rotation = rotation(configured_rotation)?;
     // Password-bearing logs require an owner-only directory as well as private files.
-    private_directory(directory, true)?;
+    private_directory(directory)?;
     let now = OffsetDateTime::now_utc();
     let path = directory.join(filename(&rotation, now));
     match fs::symlink_metadata(&path) {
@@ -163,12 +141,8 @@ fn filename(rotation: &Rotation, mut now: OffsetDateTime) -> String {
 }
 
 /// Parses only a level, preventing environment directives from enabling dependency logging.
-fn level(value: Option<&OsStr>) -> Result<LevelFilter, Box<dyn std::error::Error>> {
-    let value = value
-        .unwrap_or(OsStr::new("info"))
-        .to_str()
-        .ok_or("DV_NOTION_LOG_LEVEL must be valid text")?
-        .trim();
+fn level(value: Option<&str>) -> Result<LevelFilter, Box<dyn std::error::Error>> {
+    let value = value.unwrap_or("info").trim();
     // An empty optional setting has the same default as an absent setting.
     if value.is_empty() {
         return Ok(LevelFilter::INFO);
@@ -179,13 +153,8 @@ fn level(value: Option<&OsStr>) -> Result<LevelFilter, Box<dyn std::error::Error
 }
 
 /// Parses calendar-based UTC rotation periods without accepting arbitrary directives.
-fn rotation(value: Option<&OsStr>) -> Result<Rotation, &'static str> {
-    let value = value
-        .unwrap_or(OsStr::new(""))
-        .to_str()
-        .ok_or("DV_NOTION_LOG_ROTATION must be minutely, hourly, daily, weekly, or never")?
-        .trim()
-        .to_ascii_lowercase();
+fn rotation(value: Option<&str>) -> Result<Rotation, &'static str> {
+    let value = value.unwrap_or_default().trim().to_ascii_lowercase();
     match value.as_str() {
         "minutely" => Ok(Rotation::MINUTELY),
         "hourly" => Ok(Rotation::HOURLY),
@@ -226,8 +195,8 @@ fn subscriber(
 /// Installs runtime logging and returns the guard that must live until program exit.
 pub fn init(
     directory: &Path,
-    configured_level: Option<&OsStr>,
-    configured_rotation: Option<&OsStr>,
+    configured_level: Option<&str>,
+    configured_rotation: Option<&str>,
 ) -> Result<WorkerGuard, Box<dyn std::error::Error>> {
     let (subscriber, guard) = subscriber(
         directory,
@@ -243,36 +212,31 @@ pub fn init(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     /// Checks defaults and rejects directives that could enable sensitive dependency events.
     #[test]
     fn defaults_and_level_validation() {
         assert_eq!(level(None).unwrap(), LevelFilter::INFO);
-        assert_eq!(level(Some(OsStr::new(" "))).unwrap(), LevelFilter::INFO);
-        assert_eq!(
-            level(Some(OsStr::new("DEBUG"))).unwrap(),
-            LevelFilter::DEBUG
-        );
-        assert!(level(Some(OsStr::new("sqlx=trace"))).is_err());
-        assert!(level(Some(OsStr::new("invalid"))).is_err());
+        assert_eq!(level(Some(" ")).unwrap(), LevelFilter::INFO);
+        assert_eq!(level(Some("DEBUG")).unwrap(), LevelFilter::DEBUG);
+        assert!(level(Some("sqlx=trace")).is_err());
+        assert!(level(Some("invalid")).is_err());
         let default_dir = std::env::current_dir().unwrap().join("logs");
         assert_eq!(directory(None).unwrap(), default_dir);
-        assert_eq!(directory(Some(OsStr::new(""))).unwrap(), default_dir);
+        assert_eq!(directory(Some("")).unwrap(), default_dir);
         assert_eq!(
-            directory(Some(OsStr::new("relative-logs"))).unwrap(),
+            directory(Some("relative-logs")).unwrap(),
             std::env::current_dir().unwrap().join("relative-logs")
         );
         let temp = tempfile::tempdir().unwrap();
-        assert_eq!(
-            directory(Some(temp.path().as_os_str())).unwrap(),
-            temp.path()
-        );
+        assert_eq!(directory(temp.path().to_str()).unwrap(), temp.path());
     }
 
     #[test]
     fn validates_rotation_and_uses_daily_by_default() {
         assert_eq!(rotation(None).unwrap(), Rotation::DAILY);
-        assert_eq!(rotation(Some(OsStr::new(" "))).unwrap(), Rotation::DAILY);
+        assert_eq!(rotation(Some(" ")).unwrap(), Rotation::DAILY);
         for (value, expected) in [
             ("minutely", Rotation::MINUTELY),
             ("hourly", Rotation::HOURLY),
@@ -280,10 +244,10 @@ mod tests {
             ("weekly", Rotation::WEEKLY),
             (" never ", Rotation::NEVER),
         ] {
-            assert_eq!(rotation(Some(OsStr::new(value))).unwrap(), expected);
+            assert_eq!(rotation(Some(value)).unwrap(), expected);
         }
         for value in ["monthly", "1h", "invalid-rotation-sentinel"] {
-            let error = rotation(Some(OsStr::new(value))).unwrap_err();
+            let error = rotation(Some(value)).unwrap_err();
             assert!(!error.contains(value));
         }
     }
@@ -298,7 +262,7 @@ mod tests {
             ("never", "dv-notion.jsonl"),
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let period = rotation(Some(OsStr::new(value))).unwrap();
+            let period = rotation(Some(value)).unwrap();
             let (subscriber, guard) = subscriber(temp.path(), LevelFilter::INFO, period).unwrap();
             tracing::subscriber::with_default(subscriber, || {
                 tracing::info!(target: TARGET, event = "rotation_test");
@@ -330,6 +294,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn refuses_to_log_passwords_in_shared_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let logs = temp.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        for mode in [0o755, 0o770, 0o707, 0o720, 0o740, 0o704] {
+            fs::set_permissions(&logs, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(initial_password(&logs, None, "owner@example.test", "test-password").is_err());
+            assert_eq!(fs::read_dir(&logs).unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn initial_password_joins_runtime_logs_and_bypasses_level_filters() {
         use std::os::unix::fs::PermissionsExt;
         for period in ["minutely", "hourly", "daily", "weekly", "never"] {
@@ -339,13 +317,13 @@ mod tests {
             let path = tracing::subscriber::with_default(off, || {
                 initial_password(
                     &directory,
-                    Some(OsStr::new(period)),
+                    Some(period),
                     "owner@example.test",
                     "disposable-password-sentinel",
                 )
                 .unwrap()
             });
-            let configured = rotation(Some(OsStr::new(period))).unwrap();
+            let configured = rotation(Some(period)).unwrap();
             let (subscriber, guard) =
                 subscriber(&directory, LevelFilter::INFO, configured).unwrap();
             tracing::subscriber::with_default(subscriber, || {

@@ -174,16 +174,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let file = config::load(std::path::Path::new(".env"))?;
-    let config = |key: &str| file.get(key).map(std::ffi::OsString::from);
-    let log_dir = logging::directory(config("DV_NOTION_LOG_DIR").as_deref())?;
+    let config = |key: &str| file.get(key).map(String::as_str);
+    let log_dir = logging::directory(config("DV_NOTION_LOG_DIR"))?;
     // Account initialization writes its initial password synchronously to the runtime log.
     if command.as_deref() == Some("create-account") {
         return run(command.as_deref(), config, &log_dir).await;
     }
     let _log_guard = logging::init(
         &log_dir,
-        config("DV_NOTION_LOG_LEVEL").as_deref(),
-        config("DV_NOTION_LOG_ROTATION").as_deref(),
+        config("DV_NOTION_LOG_LEVEL"),
+        config("DV_NOTION_LOG_ROTATION"),
     )?;
     tracing::info!(target: logging::TARGET, event = "backend_starting");
     let result = run(command.as_deref(), config, &log_dir).await;
@@ -195,25 +195,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Runs account setup or the HTTP server using the existing configuration and shared log directory.
-async fn run(
+async fn run<'a>(
     command: Option<&str>,
-    config: impl Fn(&str) -> Option<std::ffi::OsString>,
+    config: impl Fn(&str) -> Option<&'a str>,
     log_dir: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let required_text = |key: &str| {
-        config(key)
-            .and_then(|value| value.into_string().ok())
-            .ok_or_else(|| format!("Set {key} in .env"))
-    };
-    let email = account::email(&required_text("DV_NOTION_EMAIL")?)?;
-    let manual_hash = config("DV_NOTION_PASSWORD_HASH")
-        .map(|value| {
-            value
-                .into_string()
-                .map_err(|_| "DV_NOTION_PASSWORD_HASH must be valid text")
-        })
-        .transpose()?
-        .filter(|value| !value.trim().is_empty());
+    let required_text = |key: &str| config(key).ok_or_else(|| format!("Set {key} in .env"));
+    let email = account::email(required_text("DV_NOTION_EMAIL")?)?;
+    let manual_hash = config("DV_NOTION_PASSWORD_HASH").filter(|value| !value.trim().is_empty());
     // Only the existing setup command or normal server startup may use account data.
     match command {
         Some("create-account") if manual_hash.is_some() => {
@@ -259,27 +248,21 @@ async fn run(
     account::migrate(&pool).await?;
     // Generate credentials only for the explicit setup command, outside tracing.
     if command == Some("create-account") {
-        let path = account::create(
-            log_dir,
-            &pool,
-            &email,
-            config("DV_NOTION_LOG_ROTATION").as_deref(),
-        )
-        .await?;
+        let path =
+            account::create(log_dir, &pool, &email, config("DV_NOTION_LOG_ROTATION")).await?;
         println!(
             "Account created. Find initial_password in {}.",
             path.display()
         );
         return Ok(());
     }
-    let listen_addr = config::listen_addr(
-        config("DV_NOTION_HOST").as_deref(),
-        config("DV_NOTION_PORT").as_deref(),
-    )?;
+    let listen_addr = config::listen_addr(config("DV_NOTION_HOST"), config("DV_NOTION_PORT"))?;
     // Prefer the stored account; the manual hash remains a compatibility fallback.
     let password_hash = match account::stored_hash(&pool, &email).await? {
         Some(hash) => hash,
-        None => manual_hash.ok_or("No account password is configured; run create-account first")?,
+        None => manual_hash
+            .ok_or("No account password is configured; run create-account first")?
+            .to_owned(),
     };
     // Refuse unsupported password verifiers before accepting login requests.
     if !password_hash.starts_with("$argon2id$") {
@@ -287,7 +270,7 @@ async fn run(
     }
     if let Some(path) = account::import_initial_password(
         log_dir,
-        config("DV_NOTION_LOG_ROTATION").as_deref(),
+        config("DV_NOTION_LOG_ROTATION"),
         &email,
         &password_hash,
     )? {
@@ -296,8 +279,7 @@ async fn run(
     tracing::debug!(target: logging::TARGET, event = "account_loaded");
     let store = SqliteStore::new(pool);
     store.migrate().await?;
-    let secure =
-        config("DV_NOTION_INSECURE_LOCAL_HTTP").as_deref() != Some(std::ffi::OsStr::new("1"));
+    let secure = config("DV_NOTION_INSECURE_LOCAL_HTTP") != Some("1");
     let app = app(User::new(email, password_hash), store, secure);
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     tracing::info!(target: logging::TARGET, event = "backend_started", address = %listener.local_addr()?);
@@ -341,6 +323,44 @@ mod tests {
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn rejects_invalid_hashes_from_database_and_manual_configuration() {
+        for stored in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("account.sqlite3");
+            let pool = SqlitePoolOptions::new()
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&path)
+                        .create_if_missing(true),
+                )
+                .await
+                .unwrap();
+            account::migrate(&pool).await.unwrap();
+            let mut values = std::collections::HashMap::from([
+                ("DV_NOTION_EMAIL", "owner@example.test"),
+                ("DV_NOTION_SESSION_DB", path.to_str().unwrap()),
+            ]);
+            if stored {
+                sqlx::query("INSERT INTO dv_notion_account VALUES (1, 'owner@example.test', 'invalid-hash-sentinel')")
+                    .execute(&pool).await.unwrap();
+            } else {
+                values.insert("DV_NOTION_PASSWORD_HASH", "invalid-hash-sentinel");
+            }
+            pool.close().await;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                run(None, |key| values.get(key).copied(), dir.path()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Configure a valid Argon2id password hash"
+            );
+        }
+    }
 
     async fn request(
         app: &Router,

@@ -1,5 +1,4 @@
 use std::{
-    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -45,13 +44,8 @@ pub async fn stored_hash(pool: &SqlitePool, email: &str) -> AccountResult<Option
             .fetch_optional(pool)
             .await?;
     match row {
-        Some((stored_email, hash)) if stored_email == email && hash.starts_with("$argon2id$") => {
-            Ok(Some(hash))
-        }
-        Some(_) => Err(invalid(
-            "The SQLite account does not match the configured email or has an invalid hash",
-        )
-        .into()),
+        Some((stored_email, hash)) if stored_email == email => Ok(Some(hash)),
+        Some(_) => Err(invalid("The SQLite account does not match the configured email").into()),
         None => Ok(None),
     }
 }
@@ -60,7 +54,7 @@ pub async fn create(
     log_dir: &Path,
     pool: &SqlitePool,
     email: &str,
-    configured_rotation: Option<&OsStr>,
+    configured_rotation: Option<&str>,
 ) -> AccountResult<PathBuf> {
     if sqlx::query_scalar::<_, i64>("SELECT id FROM dv_notion_account WHERE id = 1")
         .fetch_optional(pool)
@@ -105,7 +99,7 @@ pub async fn create(
 /// Moves a verified legacy password into the runtime log once, without changing the account.
 pub fn import_initial_password(
     log_dir: &Path,
-    configured_rotation: Option<&OsStr>,
+    configured_rotation: Option<&str>,
     email: &str,
     hash: &str,
 ) -> AccountResult<Option<PathBuf>> {
@@ -196,14 +190,9 @@ mod tests {
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir(blocked.join("dv-notion.jsonl")).unwrap();
         assert!(
-            create(
-                &blocked,
-                &pool,
-                "owner@example.test",
-                Some(OsStr::new("never"))
-            )
-            .await
-            .is_err()
+            create(&blocked, &pool, "owner@example.test", Some("never"))
+                .await
+                .is_err()
         );
         assert!(
             stored_hash(&pool, "owner@example.test")
