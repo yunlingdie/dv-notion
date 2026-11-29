@@ -1,4 +1,5 @@
 mod account;
+mod config;
 mod logging;
 
 use std::{fmt, path::PathBuf, sync::Arc};
@@ -172,23 +173,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // A missing optional .env is allowed; malformed content fails without printing its values.
-    let file = match dotenvy::from_path_iter(".env") {
-        Ok(entries) => entries
-            .collect::<Result<std::collections::HashMap<_, _>, _>>()
-            .map_err(|_| "Unable to read or parse .env in the current directory")?,
-        Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::collections::HashMap::new()
-        }
-        Err(_) => return Err("Unable to read or parse .env in the current directory".into()),
-    };
-    let config = |key: &str| std::env::var_os(key).or_else(|| file.get(key).map(Into::into));
+    let file = config::load(std::path::Path::new(".env"))?;
+    let config = |key: &str| file.get(key).map(std::ffi::OsString::from);
     let log_dir = logging::directory(config("DV_NOTION_LOG_DIR").as_deref())?;
-    // Account initialization alone owns the private password file and its directory checks.
+    // Account initialization writes its initial password synchronously to the runtime log.
     if command.as_deref() == Some("create-account") {
         return run(command.as_deref(), config, &log_dir).await;
     }
-    let _log_guard = logging::init(&log_dir, config("DV_NOTION_LOG_LEVEL").as_deref())?;
+    let _log_guard = logging::init(
+        &log_dir,
+        config("DV_NOTION_LOG_LEVEL").as_deref(),
+        config("DV_NOTION_LOG_ROTATION").as_deref(),
+    )?;
     tracing::info!(target: logging::TARGET, event = "backend_starting");
     let result = run(command.as_deref(), config, &log_dir).await;
     // Report a fixed event so database or authentication errors cannot expose their values.
@@ -207,7 +203,7 @@ async fn run(
     let required_text = |key: &str| {
         config(key)
             .and_then(|value| value.into_string().ok())
-            .ok_or_else(|| format!("Set {key} in .env or the process environment"))
+            .ok_or_else(|| format!("Set {key} in .env"))
     };
     let email = account::email(&required_text("DV_NOTION_EMAIL")?)?;
     let manual_hash = config("DV_NOTION_PASSWORD_HASH")
@@ -263,13 +259,23 @@ async fn run(
     account::migrate(&pool).await?;
     // Generate credentials only for the explicit setup command, outside tracing.
     if command == Some("create-account") {
-        let path = account::create(log_dir, &pool, &email).await?;
+        let path = account::create(
+            log_dir,
+            &pool,
+            &email,
+            config("DV_NOTION_LOG_ROTATION").as_deref(),
+        )
+        .await?;
         println!(
-            "Account created. Save the password from {} and then remove that file.",
+            "Account created. Find initial_password in {}.",
             path.display()
         );
         return Ok(());
     }
+    let listen_addr = config::listen_addr(
+        config("DV_NOTION_HOST").as_deref(),
+        config("DV_NOTION_PORT").as_deref(),
+    )?;
     // Prefer the stored account; the manual hash remains a compatibility fallback.
     let password_hash = match account::stored_hash(&pool, &email).await? {
         Some(hash) => hash,
@@ -279,13 +285,21 @@ async fn run(
     if !password_hash.starts_with("$argon2id$") {
         return Err("Configure a valid Argon2id password hash".into());
     }
+    if let Some(path) = account::import_initial_password(
+        log_dir,
+        config("DV_NOTION_LOG_ROTATION").as_deref(),
+        &email,
+        &password_hash,
+    )? {
+        println!("Initial password moved into {}.", path.display());
+    }
     tracing::debug!(target: logging::TARGET, event = "account_loaded");
     let store = SqliteStore::new(pool);
     store.migrate().await?;
     let secure =
         config("DV_NOTION_INSECURE_LOCAL_HTTP").as_deref() != Some(std::ffi::OsStr::new("1"));
     let app = app(User::new(email, password_hash), store, secure);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 3000)).await?;
+    let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     tracing::info!(target: logging::TARGET, event = "backend_started", address = %listener.local_addr()?);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

@@ -11,9 +11,13 @@
 # 后端本地配置（可能包含密码哈希）
 /backend/.env
 
-# 后端初始密码输出
+# 旧版遗留的独立初始密码文件
 **/initial-password.txt
 **/.dv-notion-initial-password-*
 
-# 按天轮转的后端运行日志
+# 后端运行日志（含不轮转模式）
 **/dv-notion.*.jsonl
+**/dv-notion.jsonl
+
+# 本地 SQLite 数据库及其 journal、WAL、SHM 文件
+/backend/data/
