@@ -6,7 +6,8 @@
   "features": {
     "ghcr.io/devcontainers/features/node:2": {
       "version": "lts"
-    }
+    },
+    "ghcr.io/devcontainers/features/sshd:1": {}
   },
   "remoteUser": "vscode",
   "forwardPorts": [5173, 3000],
