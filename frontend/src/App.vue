@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
+import EditorPage from './components/EditorPage.vue'
 
 const activeUser = ref('')
 const email = ref('')
@@ -70,15 +71,12 @@ async function changeSession(action: 'login' | 'logout') {
 </script>
 
 <template>
-  <main class="stage">
+  <EditorPage v-if="activeUser" :user="activeUser" :busy="busy" :message="message" @logout="changeSession('logout')" />
+  <main v-else class="stage">
     <section class="card" aria-labelledby="login-title">
       <p class="brand"><span aria-hidden="true" class="mark">D</span> DV Notion</p>
-      <h1 id="login-title">{{ activeUser ? '欢迎回来' : '登录' }}</h1>
-      <template v-if="activeUser">
-        <p class="intro">{{ activeUser }}</p>
-        <button class="primary" :disabled="busy" @click="changeSession('logout')">退出登录</button>
-      </template>
-      <template v-else>
+      <h1 id="login-title">登录</h1>
+      <template>
         <p class="intro">登录后进入你的笔记空间。</p>
         <form @submit.prevent="changeSession('login')">
           <div class="field">
@@ -112,7 +110,6 @@ async function changeSession(action: 'login' | 'logout') {
           <button class="primary" :disabled="busy">{{ busy ? '请稍候…' : '登录' }}</button>
         </form>
       </template>
-      <p v-if="activeUser && message" class="feedback" role="status">{{ message }}</p>
     </section>
   </main>
 </template>
